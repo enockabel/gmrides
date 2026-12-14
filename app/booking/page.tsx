@@ -1,6 +1,6 @@
 "use client";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { ChevronRight, User, Mail, Phone, Lock, Loader2, CheckCircle, Smartphone, CreditCard, DollarSign } from "lucide-react";
 import { calculateFare, getTravelTime, getArrivalTime } from "../lib/pricing";
 import StripePayment from "../components/StripePayment";
@@ -12,7 +12,6 @@ const seatLayout = [
   ["1A","1B","","1C","1D"],["2A","2B","","2C","2D"],["3A","3B","","3C","3D"],
   ["4A","4B","","4C","4D"],["5A","5B","","5C","5D"],["6A","6B","","6C","6D"],["7A","7B","","7C","7D"],
 ];
-const booked = ["1A","2C","3B","5D","6A"];
 
 function Booking() {
   const p = useSearchParams();
@@ -52,6 +51,21 @@ function Booking() {
   const [checkoutRequestId, setCheckoutRequestId] = useState("");
   const [discount, setDiscount] = useState<{ percent: number; amount: number; total: number } | null>(null);
   const [payStatus, setPayStatus] = useState<"idle"|"waiting"|"confirmed"|"timeout">("idle");
+  const [booked, setBooked] = useState<string[]>([]);
+  const [bookingSeats, setBookingSeats] = useState("");
+  const travelDate = p.get("date") || new Date().toISOString().split("T")[0];
+
+  const loadTaken = async () => {
+    try {
+      const q = new URLSearchParams({ from_location: from, to_location: to, travel_date: travelDate, departure_time: depTime });
+      const res = await fetch(`${API}/bookings/taken-seats?${q}`, { headers: { Accept: "application/json" } });
+      const data = await res.json();
+      if (data.success) setBooked(data.taken_seats);
+    } catch {}
+  };
+
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { if (from && to) loadTaken(); }, [from, to, travelDate, depTime]);
 
   const pollMpesa = (checkoutId: string) => {
     let elapsed = 0;
@@ -97,6 +111,13 @@ function Booking() {
       })
     });
     const data = await res.json();
+    if (res.status === 409) {
+      const taken: string[] = data.taken_seats || [];
+      setBooked((b) => Array.from(new Set([...b, ...taken])));
+      setSelSeats((sel) => sel.filter((x) => !taken.includes(x)));
+      loadTaken();
+      throw new Error(`Seat${taken.length === 1 ? "" : "s"} ${taken.join(", ")} ${taken.length === 1 ? "was" : "were"} just taken by another customer. Go back and pick ${taken.length === 1 ? "another seat" : "other seats"}.`);
+    }
     if (!data.success) throw new Error(data.message || "Booking failed");
     if (data.discount_percent > 0) {
       setDiscount({ percent: data.discount_percent, amount: data.discount_amount, total: Number(data.booking.total_kes) });
@@ -108,9 +129,14 @@ function Booking() {
     setProcessing(true);
     setError("");
     try {
-      const booking = await createBooking();
+      // Retrying payment for the same seats reuses the booking (and its seat hold)
+      const seatKey = [...selSeats].sort().join(",");
+      const booking = bookingId && bookingSeats === seatKey
+        ? { id: bookingId, booking_reference: bookingRef }
+        : await createBooking();
       setBookingId(booking.id);
       setBookingRef(booking.booking_reference);
+      setBookingSeats(seatKey);
 
       if (payMethod === "mpesa") {
         const res = await fetch(`${API}/payments/mpesa/initiate`, {
@@ -119,6 +145,12 @@ function Booking() {
           body: JSON.stringify({ booking_id: booking.id, phone: mpesaPhone || phone, amount: totalKES })
         });
         const data = await res.json();
+        if (res.status === 409) {
+          // Hold expired or booking no longer pending: next attempt starts a fresh booking
+          setBookingId(null);
+          setBookingSeats("");
+          loadTaken();
+        }
         if (!data.success) throw new Error(data.message);
         setCheckoutRequestId(data.checkout_request_id);
         setPayStatus("waiting");
